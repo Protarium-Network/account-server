@@ -6,8 +6,7 @@ in front of a real Nintendo Network Account System (NNAS) implementation
 request **except** the matchmaking handshake, which it re-signs so the console
 connects to your own NEX servers instead of the upstream's.
 
-This is the account component of the [Protarium](https://github.com/Protarium-Network)
-network, extracted to run on its own.
+This is the account component of the [Protarium Network](https://github.com/Protarium-Network), extracted to run on its own.
 
 ## What it does
 

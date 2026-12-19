@@ -224,7 +224,7 @@ func (service *Service) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 
 	pid, status, body, err := service.fetchPNIDProfile(request)
 	if err != nil {
-		if status != 0 && len(body) > 0 {
+		if status >= http.StatusBadRequest && len(body) > 0 {
 			writer.WriteHeader(status)
 			_, _ = writer.Write(body)
 		} else {
@@ -296,7 +296,7 @@ func (service *Service) handleServiceToken(writer http.ResponseWriter, request *
 
 	pid, status, body, err := service.fetchPNIDProfile(request)
 	if err != nil {
-		if status != 0 && len(body) > 0 {
+		if status >= http.StatusBadRequest && len(body) > 0 {
 			writer.WriteHeader(status)
 			_, _ = writer.Write(body)
 		} else {
@@ -337,6 +337,10 @@ func (service *Service) fetchPNIDProfile(request *http.Request) (uint32, int, []
 	upstreamRequest.Host = service.config.Upstream.Host
 	upstreamRequest.RequestURI = ""
 	upstreamRequest.Header.Del("X-Forwarded-For")
+	// This response is parsed locally. Let Go negotiate and decode compression
+	// instead of inheriting the console's Accept-Encoding for a different request.
+	upstreamRequest.Header.Del("Accept-Encoding")
+	upstreamRequest.Header.Set("Accept", "application/xml, text/xml")
 
 	response, err := service.client.Do(upstreamRequest)
 	if err != nil {
@@ -351,7 +355,11 @@ func (service *Service) fetchPNIDProfile(request *http.Request) (uint32, int, []
 		return 0, response.StatusCode, body, fmt.Errorf("profile rejected with HTTP %d", response.StatusCode)
 	}
 	pid, err := parsePNIDProfile(body)
-	return pid, response.StatusCode, body, err
+	if err != nil {
+		return 0, response.StatusCode, nil, fmt.Errorf("parse upstream profile (type=%q, encoding=%q, size=%d): %w",
+			response.Header.Get("Content-Type"), response.Header.Get("Content-Encoding"), len(body), err)
+	}
+	return pid, response.StatusCode, body, nil
 }
 
 func parsePNIDProfile(body []byte) (uint32, error) {

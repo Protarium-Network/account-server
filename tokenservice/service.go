@@ -1,3 +1,12 @@
+// Package tokenservice implements the Protarium account server: a reverse proxy
+// in front of a real Nintendo Network Account System (NNAS) implementation that
+// transparently forwards every request upstream except the NEX token and
+// service token exchanges, which it answers itself with credentials that are
+// only valid on the operator's own NEX servers.
+//
+// The console still authenticates against the upstream account provider (default
+// https://account.pretendo.cc) for its PNID; this server only re-points the
+// matchmaking handshake at self-hosted game servers.
 package tokenservice
 
 import (
@@ -26,26 +35,50 @@ import (
 	"github.com/PretendoNetwork/plogger-go"
 )
 
+// Logger is used for all request logging. main() may replace it.
 var Logger = plogger.NewLogger()
 
+// maxUpstreamProfileBytes caps the profile XML read into memory to guard against
+// oversized or misbehaving upstream responses.
 const maxUpstreamProfileBytes = 1 << 20
 
+// GameServerConfig is one entry in Config.GameServers: the NEX authentication
+// server a given game_server_id should be pointed at, plus an optional title-ID
+// allowlist. An empty AllowedTitles means "any title" - appropriate for
+// single-title game servers where the game_server_id match is gate enough.
 type GameServerConfig struct {
 	Host          string
 	AuthPort      uint16
 	AllowedTitles map[string]struct{}
 }
 
+// Config is the immutable configuration passed to New.
 type Config struct {
-	Upstream              *url.URL
-	GameServers           map[string]GameServerConfig
-	AESKey                []byte
-	PasswordSecret        []byte
+	// Upstream is the real NNAS provider every non-intercepted request is
+	// proxied to. Must be an https URL.
+	Upstream *url.URL
+	// GameServers maps a lowercase hex game_server_id to the NEX auth server
+	// that should handle it.
+	GameServers map[string]GameServerConfig
+	// AESKey is the 32-byte AES-256 key used to sign NEX tokens. It must match
+	// the key the target NEX servers validate with.
+	AESKey []byte
+	// PasswordSecret is the HMAC secret (>= 32 bytes) used to derive the stable
+	// per-PID NEX password. It must match the secret the target NEX servers use.
+	PasswordSecret []byte
+	// ServiceTokenClientIDs is the set of lowercase client_id values allowed to
+	// receive a locally signed service token.
 	ServiceTokenClientIDs map[string]struct{}
-	TokenTTL              time.Duration
-	RequestTimeout        time.Duration
-	ClientCertFile        string
-	ClientKeyFile         string
+	// TokenTTL is how long an issued NEX token stays valid. Default 15m.
+	TokenTTL time.Duration
+	// RequestTimeout bounds upstream profile lookups. Default 10s.
+	RequestTimeout time.Duration
+	// ClientCertFile / ClientKeyFile are an optional PEM client certificate the
+	// proxy presents to the upstream. Some upstreams (Pretendo behind
+	// Cloudflare) gate Wii U traffic on a console mTLS certificate. Set both or
+	// neither.
+	ClientCertFile string
+	ClientKeyFile  string
 }
 
 type Service struct {
@@ -80,6 +113,7 @@ type serviceTokenXML struct {
 	Token   string   `xml:"token"`
 }
 
+// New validates config and builds the reverse proxy.
 func New(config Config) (*Service, error) {
 	if err := validateConfig(&config); err != nil {
 		return nil, err
@@ -192,6 +226,9 @@ func buildReverseProxy(upstream *url.URL, transport *http.Transport) *httputil.R
 	return proxy
 }
 
+// ServeHTTP transparently proxies every Account request to the upstream except
+// the NEX token and service token exchanges, which are re-signed for this
+// operator's own NEX servers.
 func (service *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	Logger.Infof(
 		"[ACCOUNT] Wii U %s %s?%s (title=%q, ua=%q)",
@@ -287,6 +324,8 @@ func (service *Service) handleServiceToken(writer http.ResponseWriter, request *
 		return
 	}
 
+	// The client_id selects the game server; the title is still required and is
+	// signed into the token, but no per-title allowlist is applied here.
 	titleID := normalizeTitleID(request.Header.Get("X-Nintendo-Title-ID"))
 	if titleID == "" {
 		http.Error(writer, "X-Nintendo-Title-ID is required", http.StatusBadRequest)
@@ -345,6 +384,8 @@ func (service *Service) buildProfileRequest(request *http.Request) *http.Request
 	return cloned
 }
 
+// fetchPNIDProfile calls the upstream /v1/api/people/@me/profile with the
+// console's own credentials to confirm the PNID before issuing a local token.
 func (service *Service) fetchPNIDProfile(request *http.Request) upstreamProfileResult {
 	response, err := service.client.Do(service.buildProfileRequest(request))
 	if err != nil {
@@ -397,6 +438,9 @@ func normalizeTitleID(raw string) string {
 	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "0x"))
 }
 
+// passwordFromPID derives the stable per-PID NEX password. The account endpoint
+// and the NEX auth server independently derive the same secret from
+// PasswordSecret, so no credential is ever stored.
 func passwordFromPID(secret []byte, pid uint32) (string, bool) {
 	if len(secret) < 32 {
 		return "", false
@@ -408,6 +452,9 @@ func passwordFromPID(secret []byte, pid uint32) (string, bool) {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), true
 }
 
+// issueToken produces a Pretendo-format NEX token (AES-256-CBC, zero IV, PKCS#7
+// padding, CRC32 of the plaintext prepended) as consumed by nex-go's
+// ValidatePretendoLoginData.
 func issueToken(key []byte, pid uint32, titleID uint64, ttl time.Duration) (string, error) {
 	token := common_globals.NEXToken{
 		SystemType:  1,
@@ -439,6 +486,8 @@ func issueToken(key []byte, pid uint32, titleID uint64, ttl time.Duration) (stri
 	return base64.StdEncoding.EncodeToString(result), nil
 }
 
+// issueServiceToken produces the 60-byte HMAC-SHA256 service token:
+// pid(4) | titleID(8) | issued_ms(8) | expires_ms(8) | mac(32), all big-endian.
 func issueServiceToken(key []byte, pid uint32, titleID uint64, issued, expires time.Time) (string, error) {
 	data := make([]byte, 28)
 	binary.BigEndian.PutUint32(data[0:4], pid)
@@ -451,6 +500,7 @@ func issueServiceToken(key []byte, pid uint32, titleID uint64, issued, expires t
 	return base64.StdEncoding.EncodeToString(append(data, mac.Sum(nil)...)), nil
 }
 
+// DecodeHexSecret parses a hex-encoded secret and checks its decoded length.
 func DecodeHexSecret(value string, expected int) ([]byte, error) {
 	decoded, err := hex.DecodeString(strings.TrimSpace(value))
 	if err != nil || len(decoded) != expected {

@@ -1,8 +1,13 @@
 package tokenservice
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -120,5 +125,169 @@ func TestParsePNIDProfile(t *testing.T) {
 
 	if _, err := parsePNIDProfile([]byte(`<?xml version="1.0"?><errors><error><code>1021</code></error></errors>`)); err == nil {
 		t.Fatal("expected an error for a Pretendo error response")
+	}
+}
+
+func newTestServiceWithUpstream(t *testing.T, upstreamURL string) *Service {
+	t.Helper()
+
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+
+	cfg := baseTestConfig()
+	cfg.Upstream = parsed
+	cfg.GameServers = map[string]GameServerConfig{
+		"1012f100": {
+			Host:     "nex.example.test",
+			AuthPort: 25000,
+			AllowedTitles: map[string]struct{}{
+				"0005000010144e00": {},
+			},
+		},
+	}
+	cfg.ServiceTokenClientIDs = map[string]struct{}{
+		"client-ok": {},
+	}
+	cfg.TokenTTL = time.Minute
+	cfg.RequestTimeout = 2 * time.Second
+
+	svc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	return svc
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestNexToken_AcceptsGzipProfileAndStripsAcceptEncoding(t *testing.T) {
+	var seenAccept string
+	var seenEncoding string
+	var seenPath string
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenAccept = r.Header.Get("Accept")
+		seenEncoding = r.Header.Get("Accept-Encoding")
+
+		xmlBody, _ := xml.Marshal(pnidProfileXML{PID: 1768140980})
+		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gzipBytes(t, xmlBody))
+	}))
+	defer upstream.Close()
+
+	svc := newTestServiceWithUpstream(t, upstream.URL)
+	svc.client = upstream.Client()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/api/provider/nex_token/@me?game_server_id=1012f100", nil)
+	req.Header.Set("X-Nintendo-Title-ID", " 0x0005000010144e00 ")
+	req.Header.Set("Accept-Encoding", "br, gzip")
+
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (body=%q)", rec.Code, rec.Body.String())
+	}
+	if seenPath != "/v1/api/people/@me/profile" {
+		t.Fatalf("unexpected upstream path %q", seenPath)
+	}
+	if !strings.Contains(seenAccept, "application/xml") {
+		t.Fatalf("expected XML Accept header, got %q", seenAccept)
+	}
+	if seenEncoding == "br, gzip" {
+		t.Fatalf("expected client Accept-Encoding to be replaced by Go transport, got %q", seenEncoding)
+	}
+
+	var out nexTokenXML
+	if err := xml.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal nex_token: %v", err)
+	}
+	if out.PID != 1768140980 {
+		t.Fatalf("expected PID 1768140980, got %d", out.PID)
+	}
+}
+
+func TestNexToken_InvalidProfileReturns502NotUpstream200(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not-xml-profile"))
+	}))
+	defer upstream.Close()
+
+	svc := newTestServiceWithUpstream(t, upstream.URL)
+	svc.client = upstream.Client()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/api/provider/nex_token/@me?game_server_id=1012f100", nil)
+	req.Header.Set("X-Nintendo-Title-ID", "0005000010144e00")
+
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on invalid profile, got %d (body=%q)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "not-xml-profile") {
+		t.Fatalf("upstream invalid body leaked to console: %q", rec.Body.String())
+	}
+}
+
+func TestServiceToken_Forwards401ErrorBody(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("<error><code>001</code></error>"))
+	}))
+	defer upstream.Close()
+
+	svc := newTestServiceWithUpstream(t, upstream.URL)
+	svc.client = upstream.Client()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/api/provider/service_token/@me?client_id=client-ok", nil)
+	req.Header.Set("X-Nintendo-Title-ID", "0x0005000010144e00")
+
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+	if rec.Body.String() != "<error><code>001</code></error>" {
+		t.Fatalf("unexpected error body: %q", rec.Body.String())
+	}
+}
+
+func TestFetchPNIDProfile_NetworkFailureReturns502(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	upstream.Close()
+
+	svc := newTestServiceWithUpstream(t, upstream.URL)
+	svc.client = upstream.Client()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/api/provider/nex_token/@me?game_server_id=1012f100", nil)
+	req.Header.Set("X-Nintendo-Title-ID", "0005000010144e00")
+
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on network failure, got %d", rec.Code)
 	}
 }
